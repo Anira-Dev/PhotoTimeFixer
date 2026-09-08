@@ -118,7 +118,7 @@ import kotlin.math.abs
 class MainActivity : ComponentActivity() {
 
     companion object {
-        /** 方案1（默认）：以 EXIF 拍摄时间与文件时间中较早者为正确时间。 */
+        /** 方案1（默认）：以 EXIF 拍摄时间为正确时间（仅限 EXIF 中有拍摄时间的照片）。 */
         const val SCHEME_TAKEN = 0
 
         /** 方案2：从照片文件名解析拍摄时间（如 IMG_20230905_143022.jpg）。 */
@@ -385,7 +385,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        // 计划本次修复将要执行的动作：重命名（方案1 + 开关）与 EXIF 写入（方案2 + 开关）。
+        // 计划本次修复将要执行的动作：重命名（方案1 + 开关）与 EXIF 写入（开关 + 有正确时间依据）。
         // 计划含磁盘检查（目标名是否占用），放 IO 线程，避免选中上千张时卡主线程。
         fixPlanning = true
         lifecycleScope.launch {
@@ -398,8 +398,8 @@ class MainActivity : ComponentActivity() {
             } else {
                 emptyMap()
             }
-            val exifCount = if (fixScheme == SCHEME_FILENAME && writeExif) {
-                selected.count { it.filenameMillis > 0 }
+            val exifCount = if (writeExif) {
+                selected.count { it.filenameMillis > 0 || it.dateTakenMillis > 0 }
             } else {
                 0
             }
@@ -455,7 +455,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun buildRenameTarget(item: MediaItem): String? {
         if (item.dateTakenMillis <= 0 || item.path.isBlank()) return null
-        val correctMillis = minOf(item.dateTakenMillis, item.dateModifiedSeconds * 1000)
+        val correctMillis = item.dateTakenMillis
         val newName = buildRenamedName(item.name, correctMillis) ?: return null
         if (newName == item.name) return null
         val parent = File(item.path).parent ?: return null
@@ -488,15 +488,17 @@ class MainActivity : ComponentActivity() {
     /**
      * 修复单张照片：
      * 1. 依据当前方案确定正确时间——
-     *    · 方案1（默认）：取「文件时间与拍摄时间中更早者」；
-     *    · 方案2：优先取从文件名解析出的拍摄时间，解析失败时回退到方案1 逻辑；
-     * 2. 方案2 且文件名可解析、且「写入 EXIF」开关开启时，把该时间写入照片 EXIF——
-     *    因为系统重扫时优先按 EXIF 重建 date_taken，若文件内 EXIF 本身错误或缺失，
-     *    只改文件时间会导致相册日期又被「恢复」错误；
+     *    · 方案1（默认）：直接取 EXIF 拍摄时间（仅限 EXIF 有拍摄时间的照片）；
+     *    · 方案2：取从文件名解析出的拍摄时间，解析失败时回退到方案1 逻辑；
+     * 2. 「写入 EXIF」开关开启且照片有正确时间依据（文件名或拍摄时间）时，
+     *    把该时间统一写入照片 EXIF 的拍摄/修改/数字化三个字段——
+     *    因为系统重扫时优先按 EXIF 重建 date_taken，若文件内 EXIF 时间不统一，
+     *    只改文件时间会导致相册日期又被「恢复」错误；三字段已全部一致时跳过重写；
      * 3. 方案1 且传入 renameTo 时（「按 EXIF 重命名」开关，已经用户二次确认），
      *    先把文件重命名为 EXIF 时间对应的名字；
-     * 4. 把文件时间设为该时间；
-     * 5. 通过 rename 走 → 删记录 → rename 回 → 触发重扫，让系统按文件时间重建 date_taken。
+     * 4. 把文件修改时间设为该时间（文件系统创建时间无 API 可改，也不参与相册显示）；
+     * 5. 通过 rename 走 → 删记录 → rename 回 → 触发重扫，让系统按 EXIF 与文件时间
+     *    重建 MediaStore 的 date_taken / date_modified，实现三个时间统一。
      */
     private fun fixOne(item: MediaItem, renameTo: String? = null): Boolean {
         if (item.path.isBlank()) return false
@@ -504,10 +506,15 @@ class MainActivity : ComponentActivity() {
         if (!file.exists()) return false
 
         val modifiedMillis = item.dateModifiedSeconds * 1000
-        val takenMillis = item.dateTakenMillis
-        val fallbackMillis = if (takenMillis > 0) minOf(takenMillis, modifiedMillis) else modifiedMillis
         val useFilenameTime = fixScheme == SCHEME_FILENAME && item.filenameMillis > 0
-        val correctMillis = if (useFilenameTime) item.filenameMillis else fallbackMillis
+        val correctMillis = when {
+            useFilenameTime -> item.filenameMillis
+            item.dateTakenMillis > 0 -> item.dateTakenMillis
+            else -> modifiedMillis
+        }
+        // EXIF 写入条件：开关开启且有正确时间依据（文件名时间或 EXIF 拍摄时间）。
+        // 两者都没有时无依据可写，仅修复文件时间。
+        val shouldWriteExif = writeExif && (item.filenameMillis > 0 || item.dateTakenMillis > 0)
 
         return try {
             // 先重命名（新名字），再做其它改动
@@ -518,8 +525,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
             // 先写 EXIF 再改文件时间：saveAttributes 重写文件会更新修改时间
-            if (useFilenameTime && writeExif) {
-                writeExifDateTime(file, item.filenameMillis)
+            if (shouldWriteExif) {
+                writeExifDateTime(file, correctMillis)
             }
             file.setLastModified(correctMillis)
 
@@ -540,17 +547,23 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 把文件名时间写入照片 EXIF（DateTimeOriginal / DateTime / DateTimeDigital），
+     * 把正确时间统一写入照片 EXIF 的三个时间字段
+     * （DateTimeOriginal 拍摄 / DateTime 修改 / DateTimeDigitized 数字化≈创建），
      * 供系统重扫时按 EXIF 正确重建 date_taken。
+     * 三个字段已全部一致时跳过重写，避免无谓地重写整个文件（更快也更安全）。
      * 不支持 EXIF 写入的格式或写入失败时静默忽略，仅保留文件时间修复，不影响主流程。
      */
     private fun writeExifDateTime(file: File, millis: Long) {
         try {
             val exif = ExifInterface(file.absolutePath)
             val formatted = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(millis))
-            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, formatted)
-            exif.setAttribute(ExifInterface.TAG_DATETIME, formatted)
-            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, formatted)
+            val fields = listOf(
+                ExifInterface.TAG_DATETIME_ORIGINAL,
+                ExifInterface.TAG_DATETIME,
+                ExifInterface.TAG_DATETIME_DIGITIZED,
+            )
+            if (fields.all { exif.getAttribute(it) == formatted }) return
+            fields.forEach { exif.setAttribute(it, formatted) }
             exif.saveAttributes()
         } catch (_: Exception) {
         }

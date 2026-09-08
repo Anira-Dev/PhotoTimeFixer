@@ -29,18 +29,18 @@
     <!-- Fix scheme -->
     <string name="fix_scheme_title">Fix scheme</string>
     <string name="fix_scheme_taken">Shooting time (EXIF)</string>
-    <string name="fix_scheme_taken_desc">Use the earlier of EXIF shooting time and file time</string>
+    <string name="fix_scheme_taken_desc">Use EXIF shooting time; unify shooting/modified/created times (photos with EXIF shooting time only)</string>
     <string name="fix_scheme_filename">File name time</string>
-    <string name="fix_scheme_filename_desc">Parse time from file name, e.g. IMG_20230905_143022.jpg; fall back to shooting time when parsing fails</string>
-    <string name="exif_write_title">Write file name time into photo EXIF</string>
-    <string name="exif_write_desc">Enable when EXIF shooting time is wrong or missing</string>
+    <string name="fix_scheme_filename_desc">Parse time from file name, e.g. IMG_20230905_143022.jpg; unify shooting/modified/created times; fall back to shooting time when parsing fails</string>
+    <string name="exif_write_title">Unify photo EXIF times</string>
+    <string name="exif_write_desc">Write the correct time into EXIF shooting/modified/digitized fields, so the rebuilt gallery date stays correct</string>
     <string name="rename_to_exif_title">Rename files by EXIF time</string>
     <string name="rename_to_exif_desc">When file name time disagrees with shooting time (e.g. 8-hour offset), rename on fix; asks for confirmation first</string>
 
     <!-- Fix confirmation -->
     <string name="fix_confirm_title">Confirm fix</string>
     <string name="fix_confirm_rename">Will rename %1$d files by shooting time:</string>
-    <string name="fix_confirm_exif">Will write file name time into EXIF of %1$d photos</string>
+    <string name="fix_confirm_exif">Will unify EXIF times of %1$d photos</string>
     <string name="fix_confirm_plain">Will fix file time of %1$d photos</string>
     <string name="fix_confirm_more">…and %1$d more files</string>
     <string name="fix_confirm_ok">Confirm</string>

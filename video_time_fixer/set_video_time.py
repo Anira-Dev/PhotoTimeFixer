@@ -1,21 +1,6 @@
 # -*- coding: utf-8 -*-
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 SiRan-Dev
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
-把脚本所在文件夹（含子文件夹）下所有视频文件的【文件时间】统一为各自的【拍摄时间】。
+把脚本所在文件夹（含子文件夹）下所有视频文件的【创建时间】和【修改时间】统一为各自的【拍摄时间】。
 
 依赖：ExifTool（自动定位：脚本目录 → 脚本目录/tools → 系统 PATH）。
 用法：直接运行本脚本，或双击同目录下的「设置视频时间.bat」。
@@ -34,6 +19,10 @@ try:
     sys.stderr.reconfigure(encoding="utf-8")
 except Exception:
     pass
+
+if os.name == "nt":
+    import ctypes
+    import ctypes.wintypes as wintypes
 
 VIDEO_EXTENSIONS = {'.mp4', '.mov'}
 
@@ -107,6 +96,47 @@ def read_taken_time(exiftool, video_path):
     return None
 
 
+if os.name == "nt":
+    _kernel32 = ctypes.windll.kernel32
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    _kernel32.SetFileTime.restype = wintypes.BOOL
+    _kernel32.SetFileTime.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    _GENERIC_WRITE = 0x40000000
+    _FILE_SHARE_READ = 0x00000001
+    _FILE_SHARE_WRITE = 0x00000002
+    _OPEN_EXISTING = 3
+    _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+
+def set_creation_time_win(path, taken):
+    """Windows：用 Win32 API 设置文件创建时间。成功返回 True。"""
+    # FILETIME = 1601-01-01 起的 100 纳秒数；taken.timestamp() 已按本地时区
+    # （北京时间 +8）换算成 Unix 秒，与 os.utime 的口径一致
+    epoch_offset = 11644473600  # 1601-01-01 与 1970-01-01 之间的秒数
+    filetime = (int(taken.timestamp()) + epoch_offset) * 10**7
+    ft = ctypes.c_ulonglong(filetime)
+    handle = _kernel32.CreateFileW(
+        path, _GENERIC_WRITE, _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+        None, _OPEN_EXISTING, _FILE_FLAG_BACKUP_SEMANTICS, None,
+    )
+    if handle == _INVALID_HANDLE_VALUE or not handle:
+        return False
+    try:
+        # 只改创建时间；修改/访问时间由 os.utime 负责
+        return bool(_kernel32.SetFileTime(handle, ctypes.byref(ft), None, None))
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
 def collect_videos(script_dir):
     """收集脚本目录（含子目录）下的视频文件"""
     videos = []
@@ -152,6 +182,8 @@ def main():
             continue
         timestamp = taken.timestamp()
         os.utime(video, (timestamp, timestamp))
+        if os.name == "nt" and not set_creation_time_win(video, taken):
+            print(f"  [警告] {rel}：创建时间设置失败（修改时间已更新）")
         ok += 1
         print(f"  [完成] {rel} -> {taken.strftime('%Y-%m-%d %H:%M:%S')}")
 

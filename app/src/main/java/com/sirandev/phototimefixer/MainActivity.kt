@@ -37,6 +37,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -50,6 +51,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -107,13 +109,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /**
- * 修复相册照片「显示时间」异常的工具。
+ * 修复相册照片/视频「显示时间」异常的工具。
  *
- * 背景：通过数据线 / 小米互传导入的照片，在相册「全部照片」里显示的时间会变成
+ * 背景：通过数据线 / 小米互传导入的照片和视频，在相册里显示的时间会变成
  * 导入那一刻，而点进详情又能看到正确的拍摄时间。原因是系统媒体库中
- * 「文件时间(date_modified)」与「拍摄时间(date_taken)」不一致。
+ * 「文件时间(date_modified)」与「拍摄时间」不一致（视频还常缺失容器时间）。
  *
- * 本应用只处理照片；视频请使用工程根目录 video_time_fixer 下的脚本。
+ * 照片：统一 EXIF 三时间字段 + 文件时间后 rename 重建媒体库记录。
+ * 视频：文件名时间优先（兜底读 MP4 容器 mvhd），原位补丁容器时间 +
+ * 文件时间后 rename 重建，等价于电脑端 video_time_fixer 脚本（ExifTool）的能力。
  */
 class MainActivity : ComponentActivity() {
 
@@ -238,6 +242,11 @@ class MainActivity : ComponentActivity() {
             ) {
                 needed.add(Manifest.permission.READ_MEDIA_IMAGES)
             }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                needed.add(Manifest.permission.READ_MEDIA_VIDEO)
+            }
             if (Build.VERSION.SDK_INT >= 34 &&
                 ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
                 != PackageManager.PERMISSION_GRANTED
@@ -323,58 +332,92 @@ class MainActivity : ComponentActivity() {
 
     private fun queryMedia(): List<MediaItem> {
         val result = mutableListOf<MediaItem>()
-        val projection = arrayOf(
+        val baseProjection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.DATA,
             MediaStore.MediaColumns.DATE_ADDED,
             MediaStore.MediaColumns.DATE_MODIFIED,
-            MediaStore.MediaColumns.DATE_TAKEN,
         )
-        try {
-            contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, null, null, null
-            )?.use { cursor ->
-                val idIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-                val dataIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA)
-                val addedIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
-                val modifiedIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
-                val takenIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN)
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(idIdx)
-                    val name = cursor.getString(nameIdx) ?: "unknown"
-                    val path = cursor.getString(dataIdx) ?: ""
-                    val dateAdded = cursor.getLong(addedIdx)
-                    val dateModified = cursor.getLong(modifiedIdx)
-                    val dateTaken = cursor.getLong(takenIdx)
-                    result.add(
-                        MediaItem(
-                            uri = Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toString()),
-                            name = name,
-                            path = path,
-                            dateAddedSeconds = dateAdded,
-                            dateModifiedSeconds = dateModified,
-                            dateTakenMillis = dateTaken,
-                            filenameMillis = parseTimeFromName(name),
+        val imageProjection = baseProjection + MediaStore.MediaColumns.DATE_TAKEN
+        // 注意：部分系统（如实测的 HyperOS）video 表不含 date_taken 列，带该列查询会直接报错，
+        // 因此视频查询不带 DATE_TAKEN，容器时间改由 Mp4TimePatcher 自行读取
+        val videoUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+
+        fun queryCollection(uri: Uri, projection: Array<String>, isVideo: Boolean) {
+            try {
+                contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                    val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val dataIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA)
+                    val addedIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+                    val modifiedIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+                    val takenIdx = projection.indexOf(MediaStore.MediaColumns.DATE_TAKEN)
+                        .takeIf { it >= 0 }?.let { cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN) }
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idIdx)
+                        val name = cursor.getString(nameIdx) ?: "unknown"
+                        val path = cursor.getString(dataIdx) ?: ""
+                        val dateAdded = cursor.getLong(addedIdx)
+                        val dateModified = cursor.getLong(modifiedIdx)
+                        val dateTaken = takenIdx?.let { cursor.getLong(it) } ?: 0L
+                        val filenameMillis = parseTimeFromName(name)
+                        // 视频容器时间：仅当文件名解析不出时间时才读（读容器毫秒级，避免大库扫描变慢）
+                        val containerMillis = if (isVideo && filenameMillis <= 0L && path.isNotBlank()) {
+                            Mp4TimePatcher.readCreationMillis(File(path))
+                        } else {
+                            0L
+                        }
+                        result.add(
+                            MediaItem(
+                                uri = Uri.withAppendedPath(uri, id.toString()),
+                                name = name,
+                                path = path,
+                                dateAddedSeconds = dateAdded,
+                                dateModifiedSeconds = dateModified,
+                                dateTakenMillis = dateTaken,
+                                filenameMillis = filenameMillis,
+                                isVideo = isVideo,
+                                containerMillis = containerMillis,
+                            )
                         )
-                    )
+                    }
                 }
+            } catch (_: Exception) {
+                // 某些设备可能没有 DATA 列，忽略
             }
-        } catch (_: Exception) {
-            // 某些设备可能没有 DATA 列，忽略
         }
-        return result.sortedByDescending { it.dateTakenMillis }
+
+        queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, imageProjection, isVideo = false)
+        queryCollection(videoUri, baseProjection, isVideo = true)
+        // 排序键：拍摄时间 → 文件名时间 → 容器时间 → 文件时间（视频常无 date_taken，保证不沉底）
+        return result.sortedByDescending {
+            it.dateTakenMillis.takeIf { t -> t > 0 }
+                ?: it.filenameMillis.takeIf { f -> f > 0 }
+                ?: it.containerMillis.takeIf { c -> c > 0 }
+                ?: it.dateModifiedSeconds * 1000
+        }
     }
 
     // ── 修复 ──────────────────────────────────────────────
 
-    /** 修复前的二次确认计划：本次将执行的动作明细（重命名 / EXIF 写入 / 仅修文件时间）。 */
+    /**
+     * 是否有可靠的拍摄时间依据可执行修复（与 fixOne 的跳过逻辑保持一致）：
+     * 照片需 EXIF 拍摄时间或可解析的文件名时间；视频需文件名时间或容器时间。
+     */
+    private fun MediaItem.hasTimeSource(): Boolean = when {
+        isVideo -> videoReferenceMillis > 0
+        fixScheme == SCHEME_FILENAME && filenameMillis > 0 -> true
+        else -> dateTakenMillis > 0
+    }
+
+    /** 修复前的二次确认计划：本次将执行的动作明细（重命名 / 元数据写入 / 仅修文件时间 / 跳过）。 */
     class FixConfirmPlan(
         val items: List<MediaItem>,
         val renames: Map<MediaItem, String>,
         val exifCount: Int,
         val plainCount: Int,
+        val skipCount: Int,
     )
 
     private fun fixSelected() {
@@ -399,10 +442,18 @@ class MainActivity : ComponentActivity() {
                 emptyMap()
             }
             val exifCount = if (writeExif) {
-                selected.count { it.filenameMillis > 0 || it.dateTakenMillis > 0 }
+                selected.count { item ->
+                    if (item.isVideo) {
+                        Mp4TimePatcher.isSupported(item.name) && item.videoReferenceMillis > 0
+                    } else {
+                        item.filenameMillis > 0 || item.dateTakenMillis > 0
+                    }
+                }
             } else {
                 0
             }
+            // 无拍摄时间依据的媒体会被跳过（不做任何修改），在确认弹窗中如实告知
+            val skipCount = selected.count { !it.hasTimeSource() }
             fixPlanning = false
 
             // 任何批量修复都必须先经用户确认，杜绝绕过
@@ -410,7 +461,8 @@ class MainActivity : ComponentActivity() {
                 items = selected,
                 renames = renames,
                 exifCount = exifCount,
-                plainCount = selected.size - renames.size - exifCount,
+                plainCount = selected.size - renames.size - exifCount - skipCount,
+                skipCount = skipCount,
             )
         }
     }
@@ -486,35 +538,52 @@ class MainActivity : ComponentActivity() {
         FilenameTimeParser.buildRenamedName(name, millis)
 
     /**
-     * 修复单张照片：
-     * 1. 依据当前方案确定正确时间——
-     *    · 方案1（默认）：直接取 EXIF 拍摄时间（仅限 EXIF 有拍摄时间的照片）；
-     *    · 方案2：取从文件名解析出的拍摄时间，解析失败时回退到方案1 逻辑；
-     * 2. 「写入 EXIF」开关开启且照片有正确时间依据（文件名或拍摄时间）时，
-     *    把该时间统一写入照片 EXIF 的拍摄/修改/数字化三个字段——
-     *    因为系统重扫时优先按 EXIF 重建 date_taken，若文件内 EXIF 时间不统一，
-     *    只改文件时间会导致相册日期又被「恢复」错误；三字段已全部一致时跳过重写；
+     * 修复单个媒体文件（照片或视频）。
+     *
+     * 安全红线：没有可靠拍摄时间依据的媒体一律直接跳过，不做任何修改——
+     * · 照片：EXIF 无拍摄时间且文件名解析不出时间 → 跳过；
+     * · 视频：文件名与容器（MP4 mvhd）都没有时间 → 跳过。
+     *
+     * 1. 确定正确时间——
+     *    · 照片方案1（默认）：直接取 EXIF 拍摄时间（仅限 EXIF 有拍摄时间的照片）；
+     *    · 照片方案2：取从文件名解析出的拍摄时间，解析失败时回退到方案1 逻辑；
+     *    · 视频：文件名时间优先（与电脑端 video_time_fixer 脚本一致），
+     *      文件名不可解析时回退到容器（MP4 mvhd）时间；
+     * 2. 「写入 EXIF」开关开启且有正确时间依据时，把该时间写入文件内部——
+     *    · 照片：统一写入 EXIF 拍摄/修改/数字化三个字段；三字段已一致时跳过重写；
+     *    · 视频：原位补丁 MP4 容器 mvhd 的 creation_time / modification_time
+     *      （等价于电脑端 ExifTool 写 QuickTime:CreateDate/ModifyDate，只改几处字节不重写文件），
+     *      这样正确时间随文件走，再次拷贝/互传也不会丢失；
      * 3. 方案1 且传入 renameTo 时（「按 EXIF 重命名」开关，已经用户二次确认），
-     *    先把文件重命名为 EXIF 时间对应的名字；
+     *    先把文件重命名为正确时间对应的名字；
      * 4. 把文件修改时间设为该时间（文件系统创建时间无 API 可改，也不参与相册显示）；
-     * 5. 通过 rename 走 → 删记录 → rename 回 → 触发重扫，让系统按 EXIF 与文件时间
-     *    重建 MediaStore 的 date_taken / date_modified，实现三个时间统一。
+     * 5. 通过 rename 走 → 删记录 → rename 回 → 触发重扫，让系统按文件时间与文件内
+     *    元数据重建 MediaStore 的记录，实现时间统一。
      */
     private fun fixOne(item: MediaItem, renameTo: String? = null): Boolean {
         if (item.path.isBlank()) return false
         var file = File(item.path)
         if (!file.exists()) return false
 
-        val modifiedMillis = item.dateModifiedSeconds * 1000
         val useFilenameTime = fixScheme == SCHEME_FILENAME && item.filenameMillis > 0
-        val correctMillis = when {
-            useFilenameTime -> item.filenameMillis
-            item.dateTakenMillis > 0 -> item.dateTakenMillis
-            else -> modifiedMillis
+        val correctMillis: Long
+        val shouldWriteExif: Boolean
+        if (item.isVideo) {
+            correctMillis = item.videoReferenceMillis
+            // 无正确时间依据（文件名与容器都没有）的视频：跳过，不做任何修改
+            if (correctMillis <= 0) return false
+            // 容器补丁仅支持 MP4/MOV 系；其余格式只修文件时间
+            shouldWriteExif = writeExif && Mp4TimePatcher.isSupported(file.name)
+        } else {
+            correctMillis = when {
+                useFilenameTime -> item.filenameMillis
+                item.dateTakenMillis > 0 -> item.dateTakenMillis
+                // EXIF 无拍摄时间且文件名不可解析：跳过，绝不以文件时间兜底触碰文件
+                else -> return false
+            }
+            // EXIF 写入条件：开关开启且有正确时间依据（文件名时间或 EXIF 拍摄时间）。
+            shouldWriteExif = writeExif && (item.filenameMillis > 0 || item.dateTakenMillis > 0)
         }
-        // EXIF 写入条件：开关开启且有正确时间依据（文件名时间或 EXIF 拍摄时间）。
-        // 两者都没有时无依据可写，仅修复文件时间。
-        val shouldWriteExif = writeExif && (item.filenameMillis > 0 || item.dateTakenMillis > 0)
 
         return try {
             // 先重命名（新名字），再做其它改动
@@ -524,9 +593,13 @@ class MainActivity : ComponentActivity() {
                     file = target
                 }
             }
-            // 先写 EXIF 再改文件时间：saveAttributes 重写文件会更新修改时间
+            // 先写文件内部元数据再改文件时间：写入操作会更新文件修改时间
             if (shouldWriteExif) {
-                writeExifDateTime(file, correctMillis)
+                if (item.isVideo) {
+                    Mp4TimePatcher.patch(file, correctMillis)
+                } else {
+                    writeExifDateTime(file, correctMillis)
+                }
             }
             file.setLastModified(correctMillis)
 
@@ -587,17 +660,31 @@ class MainActivity : ComponentActivity() {
         val dateTakenMillis: Long,
         /** 从文件名解析出的拍摄时间（毫秒），解析失败为 0。 */
         val filenameMillis: Long = 0,
+        /** 是否为视频。 */
+        val isVideo: Boolean = false,
+        /** 视频容器（MP4 mvhd）中的拍摄时间（毫秒），文件名可解析或读取失败时为 0。 */
+        val containerMillis: Long = 0,
     ) {
         var selected by mutableStateOf(false)
 
+        /** 视频的正确时间依据：文件名时间优先（与电脑端脚本一致），容器时间兜底。 */
+        val videoReferenceMillis: Long
+            get() = filenameMillis.takeIf { it > 0 } ?: containerMillis
+
         /**
          * 判断显示时间是否异常：
-         * · 方案2：比较「文件名时间（或拍摄时间）」与「文件时间」；
-         * · 方案1：比较「拍摄时间」与「文件时间」；若开启「按 EXIF 重命名」，
+         * · 视频：比较「文件名时间（或容器时间）」与「文件时间」；
+         * · 照片方案2：比较「文件名时间（或拍摄时间）」与「文件时间」；
+         * · 照片方案1：比较「拍摄时间」与「文件时间」；若开启「按 EXIF 重命名」，
          *   文件名时间与拍摄时间不符（如文件名时区少 8 小时）也标记为异常，
          *   以便「全选异常」后通过重命名修复。
          */
         fun isAbnormal(scheme: Int, thresholdSeconds: Long, renameEnabled: Boolean = false): Boolean {
+            if (isVideo) {
+                val referenceMillis = videoReferenceMillis
+                if (referenceMillis <= 0) return false
+                return abs(referenceMillis / 1000 - dateModifiedSeconds) > thresholdSeconds
+            }
             if (scheme == SCHEME_FILENAME) {
                 val referenceMillis = if (filenameMillis > 0) filenameMillis else dateTakenMillis
                 if (referenceMillis <= 0) return false
@@ -634,6 +721,9 @@ class MainActivity : ComponentActivity() {
         try {
             if (Build.VERSION.SDK_INT >= 29) {
                 contentResolver.loadThumbnail(item.uri, Size(256, 256), null)
+            } else if (item.isVideo) {
+                // Android 9 及以下没有视频缩略图的便捷 API
+                null
             } else {
                 @Suppress("DEPRECATION")
                 val id = ContentUris.parseId(item.uri)
@@ -655,7 +745,7 @@ class MainActivity : ComponentActivity() {
         }
         try {
             val intent = Intent(Intent.ACTION_VIEW)
-            intent.setDataAndType(item.uri, "image/*")
+            intent.setDataAndType(item.uri, if (item.isVideo) "video/*" else "image/*")
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             startActivity(intent)
         } catch (_: Exception) {
@@ -858,6 +948,14 @@ class MainActivity : ComponentActivity() {
                                         modifier = Modifier.padding(top = 4.dp)
                                     )
                                 }
+                                if (plan.skipCount > 0) {
+                                    Text(
+                                        text = stringResource(R.string.fix_confirm_skip, plan.skipCount),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
                             }
                         },
                         confirmButton = {
@@ -974,21 +1072,41 @@ class MainActivity : ComponentActivity() {
             )
 
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.name,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                // 方案2；或方案1 开启重命名开关时，都以「文件名时间」为主时间展示，便于核对
-                val useFilenameTime = item.filenameMillis > 0 &&
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (item.isVideo) {
+                        // 视频小角标
+                        Text(
+                            text = stringResource(R.string.video_badge),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .clip(MaterialTheme.shapes.extraSmall)
+                                .padding(horizontal = 4.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    Text(
+                        text = item.name,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                // 视频以文件名时间（或容器时间）为主时间；照片按方案展示
+                val videoPrimary = item.isVideo
+                val useFilenameTime = !videoPrimary && item.filenameMillis > 0 &&
                     (fixScheme == SCHEME_FILENAME || (fixScheme == SCHEME_TAKEN && renameToExif))
-                val primaryTime = formatTime(if (useFilenameTime) item.filenameMillis else item.dateTakenMillis)
+                val primaryTime = if (videoPrimary) {
+                    formatTime(item.videoReferenceMillis)
+                } else {
+                    formatTime(if (useFilenameTime) item.filenameMillis else item.dateTakenMillis)
+                }
                 val modified = formatTime(item.dateModifiedSeconds * 1000)
                 Text(
                     text = stringResource(
-                        if (useFilenameTime) R.string.item_info_name else R.string.item_info,
+                        if (videoPrimary || useFilenameTime) R.string.item_info_name else R.string.item_info,
                         primaryTime, modified
                     ),
                     style = MaterialTheme.typography.bodySmall,

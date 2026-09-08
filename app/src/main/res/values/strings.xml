@@ -17,6 +17,7 @@
 
     <!-- Layout -->
     <string name="status_scanning">Scanning gallery…</string>
+    <string name="video_badge">Video</string>
     <string name="rescan">Rescan</string>
     <string name="select_all_abnormal">Select all</string>
     <string name="cancel_select_all">Deselect all</string>
@@ -42,6 +43,7 @@
     <string name="fix_confirm_rename">Will rename %1$d files by shooting time:</string>
     <string name="fix_confirm_exif">Will unify EXIF times of %1$d photos</string>
     <string name="fix_confirm_plain">Will fix file time of %1$d photos</string>
+    <string name="fix_confirm_skip">Will skip %1$d items without shooting time (no changes)</string>
     <string name="fix_confirm_more">…and %1$d more files</string>
     <string name="fix_confirm_ok">Confirm</string>
     <string name="fix_confirm_cancel">Cancel</string>

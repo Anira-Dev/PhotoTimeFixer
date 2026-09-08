@@ -49,16 +49,16 @@ class Mp4TimePatcherTest {
         return out
     }
 
-    /** mvhd version 0：body = ver/flags(4) + creation(4) + modification(4) + timescale(4)。 */
+    /** mvhd version 0：body = ver/flags(4) + creation(4) + modification(4) + timescale(4) + duration(4)。 */
     private fun mvhdV0(creation: Long, modification: Long) = box(
         "mvhd",
-        concat(byteArrayOf(0, 0, 0, 0), be32(creation), be32(modification), be32(600))
+        concat(byteArrayOf(0, 0, 0, 0), be32(creation), be32(modification), be32(600), be32(12000))
     )
 
-    /** mvhd version 1：body = ver/flags(4) + creation(8) + modification(8) + timescale(4)。 */
+    /** mvhd version 1：body = ver/flags(4) + creation(8) + modification(8) + timescale(4) + duration(8)。 */
     private fun mvhdV1(creation: Long, modification: Long) = box(
         "mvhd",
-        concat(byteArrayOf(1, 0, 0, 0), be64(creation), be64(modification), be32(600))
+        concat(byteArrayOf(1, 0, 0, 0), be64(creation), be64(modification), be32(600), be64(12000))
     )
 
     /** 大端读取无符号 32 位。 */
@@ -163,6 +163,22 @@ class Mp4TimePatcherTest {
         assertFalse(Mp4TimePatcher.patch(f3, millis))
         assertTrue(f3.readBytes().contentEquals(corrupt))
         f3.delete()
+    }
+
+    @Test
+    fun `readDurationMillis returns duration for both versions`() {
+        // v0：timescale=600，duration=12000 → 20 秒
+        val f0 = tempFile("dur0", ".mp4", concat(box("ftyp", byteArrayOf(1)), box("moov", mvhdV0(0, 0))))
+        assertEquals(20_000L, Mp4TimePatcher.readDurationMillis(f0))
+        f0.delete()
+        // v1
+        val f1 = tempFile("dur1", ".mov", concat(box("ftyp", byteArrayOf(1)), box("moov", mvhdV1(0, 0))))
+        assertEquals(20_000L, Mp4TimePatcher.readDurationMillis(f1))
+        f1.delete()
+        // 不支持的容器
+        val f2 = tempFile("dur2", ".mkv", byteArrayOf(1, 2, 3, 4))
+        assertEquals(0L, Mp4TimePatcher.readDurationMillis(f2))
+        f2.delete()
     }
 
     @Test

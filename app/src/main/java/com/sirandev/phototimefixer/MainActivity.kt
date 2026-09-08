@@ -368,6 +368,12 @@ class MainActivity : ComponentActivity() {
                         } else {
                             0L
                         }
+                        // 视频时长（仅读 mvhd 几个字段，毫秒级）：供异常判定的时长容差
+                        val durationMillis = if (isVideo && path.isNotBlank()) {
+                            Mp4TimePatcher.readDurationMillis(File(path))
+                        } else {
+                            0L
+                        }
                         result.add(
                             MediaItem(
                                 uri = Uri.withAppendedPath(uri, id.toString()),
@@ -379,6 +385,7 @@ class MainActivity : ComponentActivity() {
                                 filenameMillis = filenameMillis,
                                 isVideo = isVideo,
                                 containerMillis = containerMillis,
+                                durationMillis = durationMillis,
                             )
                         )
                     }
@@ -415,7 +422,10 @@ class MainActivity : ComponentActivity() {
     class FixConfirmPlan(
         val items: List<MediaItem>,
         val renames: Map<MediaItem, String>,
-        val exifCount: Int,
+        /** 将写入 EXIF 的照片数。 */
+        val exifPhotoCount: Int,
+        /** 将补丁容器的视频数。 */
+        val exifVideoCount: Int,
         val plainCount: Int,
         val skipCount: Int,
     )
@@ -441,14 +451,13 @@ class MainActivity : ComponentActivity() {
             } else {
                 emptyMap()
             }
-            val exifCount = if (writeExif) {
-                selected.count { item ->
-                    if (item.isVideo) {
-                        Mp4TimePatcher.isSupported(item.name) && item.videoReferenceMillis > 0
-                    } else {
-                        item.filenameMillis > 0 || item.dateTakenMillis > 0
-                    }
-                }
+            val exifPhotoCount = if (writeExif) {
+                selected.count { !it.isVideo && (it.filenameMillis > 0 || it.dateTakenMillis > 0) }
+            } else {
+                0
+            }
+            val exifVideoCount = if (writeExif) {
+                selected.count { it.isVideo && Mp4TimePatcher.isSupported(it.name) && it.videoReferenceMillis > 0 }
             } else {
                 0
             }
@@ -460,8 +469,9 @@ class MainActivity : ComponentActivity() {
             fixConfirm = FixConfirmPlan(
                 items = selected,
                 renames = renames,
-                exifCount = exifCount,
-                plainCount = selected.size - renames.size - exifCount - skipCount,
+                exifPhotoCount = exifPhotoCount,
+                exifVideoCount = exifVideoCount,
+                plainCount = selected.size - renames.size - exifPhotoCount - exifVideoCount - skipCount,
                 skipCount = skipCount,
             )
         }
@@ -664,6 +674,8 @@ class MainActivity : ComponentActivity() {
         val isVideo: Boolean = false,
         /** 视频容器（MP4 mvhd）中的拍摄时间（毫秒），文件名可解析或读取失败时为 0。 */
         val containerMillis: Long = 0,
+        /** 视频时长（毫秒），来自容器 mvhd，读取失败或非 MP4 容器为 0。 */
+        val durationMillis: Long = 0,
     ) {
         var selected by mutableStateOf(false)
 
@@ -673,7 +685,11 @@ class MainActivity : ComponentActivity() {
 
         /**
          * 判断显示时间是否异常：
-         * · 视频：比较「文件名时间（或容器时间）」与「文件时间」；
+         * · 视频：比较「文件名时间（或容器时间）」与「文件时间」，容差为
+         *   「用户阈值 + 视频时长」——拍摄时间是「录制开始」、文件时间是
+         *   「录制结束」，差值≈时长是正常现象（如 iPhone 的 IMG_0621.mov），
+         *   加上实际时长后不再误报，而真正的传输错误（差数小时以上）仍能检出。
+         *   时长不可知（非 MP4 容器）时退回 1 小时下限；
          * · 照片方案2：比较「文件名时间（或拍摄时间）」与「文件时间」；
          * · 照片方案1：比较「拍摄时间」与「文件时间」；若开启「按 EXIF 重命名」，
          *   文件名时间与拍摄时间不符（如文件名时区少 8 小时）也标记为异常，
@@ -683,7 +699,15 @@ class MainActivity : ComponentActivity() {
             if (isVideo) {
                 val referenceMillis = videoReferenceMillis
                 if (referenceMillis <= 0) return false
-                return abs(referenceMillis / 1000 - dateModifiedSeconds) > thresholdSeconds
+                // 容差 = 用户阈值 + 视频时长（录制开始 → 录制结束的自然差值）；
+                // 时长不可知（非 MP4 容器）时退回 1 小时下限
+                val durationSeconds = durationMillis / 1000
+                val toleranceSeconds = if (durationSeconds > 0) {
+                    thresholdSeconds + durationSeconds
+                } else {
+                    maxOf(thresholdSeconds, 3600L)
+                }
+                return abs(referenceMillis / 1000 - dateModifiedSeconds) > toleranceSeconds
             }
             if (scheme == SCHEME_FILENAME) {
                 val referenceMillis = if (filenameMillis > 0) filenameMillis else dateTakenMillis
@@ -934,9 +958,16 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                 }
-                                if (plan.exifCount > 0) {
+                                if (plan.exifPhotoCount > 0) {
                                     Text(
-                                        text = stringResource(R.string.fix_confirm_exif, plan.exifCount),
+                                        text = stringResource(R.string.fix_confirm_exif_photo, plan.exifPhotoCount),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
+                                if (plan.exifVideoCount > 0) {
+                                    Text(
+                                        text = stringResource(R.string.fix_confirm_exif_video, plan.exifVideoCount),
                                         color = MaterialTheme.colorScheme.onSurface,
                                         modifier = Modifier.padding(top = 4.dp)
                                     )

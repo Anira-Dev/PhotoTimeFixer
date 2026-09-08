@@ -41,8 +41,9 @@
     <!-- Fix confirmation -->
     <string name="fix_confirm_title">Confirm fix</string>
     <string name="fix_confirm_rename">Will rename %1$d files by shooting time:</string>
-    <string name="fix_confirm_exif">Will unify EXIF times of %1$d photos</string>
-    <string name="fix_confirm_plain">Will fix file time of %1$d photos</string>
+    <string name="fix_confirm_exif_photo">Will unify EXIF times of %1$d photos</string>
+    <string name="fix_confirm_exif_video">Will unify container times of %1$d videos</string>
+    <string name="fix_confirm_plain">Will fix file time of %1$d items</string>
     <string name="fix_confirm_skip">Will skip %1$d items without shooting time (no changes)</string>
     <string name="fix_confirm_more">…and %1$d more files</string>
     <string name="fix_confirm_ok">Confirm</string>

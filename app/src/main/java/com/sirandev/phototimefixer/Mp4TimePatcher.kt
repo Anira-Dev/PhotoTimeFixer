@@ -108,6 +108,38 @@ object Mp4TimePatcher {
     }
 
     /**
+     * 读取容器 mvhd 的视频时长（毫秒），读取失败或非支持容器返回 0。
+     * mvhd body 布局：ver/flags(4) → creation → modification → timescale(4) → duration(4/8)。
+     * 供异常判定容差使用：文件修改时间（录制结束）与拍摄时间（录制开始）的
+     * 自然差值即视频时长，判定时应加上时长容差，避免误报。
+     */
+    fun readDurationMillis(file: File): Long {
+        if (!isSupported(file.name)) return 0
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val moov = findBox(raf, 0L, raf.length(), "moov") ?: return 0
+                val mvhdRange = findBox(raf, moov.first + moov.third, moov.second, "mvhd")
+                    ?: return 0
+                raf.seek(mvhdRange.first + 8)
+                val version = raf.readByte().toInt()
+                // timescale 位于 ver/flags + creation + modification 之后
+                val timescaleOffset = mvhdRange.first + 8 + 4 + if (version == 1) 16 else 8
+                // 之后还需容纳 timescale(4) + duration(4/8)
+                val minSize = (timescaleOffset - mvhdRange.first) + if (version == 1) 12 else 8
+                if (mvhdRange.second - mvhdRange.first < minSize) return 0
+                raf.seek(timescaleOffset)
+                val timescale = readUnsignedInt(raf)
+                if (timescale <= 0) return 0
+                val duration = if (version == 1) readUnsignedLong(raf) else readUnsignedInt(raf)
+                if (duration <= 0) return 0
+                duration * 1000 / timescale
+            }
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    /**
      * 在 [start, end) 范围内查找类型为 [type] 的直接子 box，
      * 返回 (boxStart, boxEnd, headerSize)；未找到返回 null。
      */

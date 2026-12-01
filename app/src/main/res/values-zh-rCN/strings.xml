@@ -6,7 +6,7 @@
     <string name="version_name">版本 %1$s</string>
     <string name="links_section">相关链接</string>
     <string name="link_homepage">项目主页</string>
-    <string name="link_homepage_url">github.com/SiRan-Dev/PhotoTimeFixer</string>
+    <string name="link_homepage_url">github.com/Anira-Dev/PhotoTimeFixer</string>
     <string name="link_video_script">视频时间修复脚本（电脑端）</string>
     <string name="link_video_script_url">从 GitHub Releases 下载 ZIP</string>
     <string name="license_notice">许可证：GPL-3.0-or-later</string>
